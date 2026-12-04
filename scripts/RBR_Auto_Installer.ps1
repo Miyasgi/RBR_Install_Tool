@@ -118,7 +118,7 @@ function Pause-IfConsole {
 function Show-Banner {
     Write-Host ""
     Write-Host "  ┌──────────────────────────────────────────────────┐" -ForegroundColor Magenta
-    Write-Host "  │     RBR / Rally Sim Fans  自动安装助手 v1.0      │" -ForegroundColor Magenta
+    Write-Host "  │     RBR / Rally Sim Fans  自动安装后台              │" -ForegroundColor Magenta
     Write-Host "  │     需要 qBittorrent (推荐 4.x 以上版本)         │" -ForegroundColor Magenta
     Write-Host "  └──────────────────────────────────────────────────┘" -ForegroundColor Magenta
     Write-Host ""
@@ -598,8 +598,17 @@ function Enable-QbtWebUIConfig {
     $running = Get-Process "qbittorrent" -ErrorAction SilentlyContinue
     if ($running) {
         Write-Warn "检测到 qBittorrent 正在运行，将短暂关闭以更新配置..."
-        $running | Stop-Process -Force
-        Start-Sleep -Seconds 2
+        $didGraceful = $false
+        try {
+            Invoke-WebRequest "http://${script:QbtHost}:${script:QbtPort}/api/v2/app/shutdown" `
+                -Method POST -TimeoutSec 3 -UseBasicParsing -WebSession $script:QbtSession -ErrorAction Stop | Out-Null
+            Start-Sleep -Seconds 3
+            $didGraceful = $true
+        } catch {}
+        if (-not $didGraceful -or (Get-Process "qbittorrent" -ErrorAction SilentlyContinue)) {
+            Get-Process "qbittorrent" -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 2
+        }
     }
 
     foreach ($kv in $settings.GetEnumerator()) {
@@ -613,7 +622,18 @@ function Enable-QbtWebUIConfig {
         }
     }
 
-    [System.IO.File]::WriteAllText($configFile, $ini, [System.Text.Encoding]::UTF8)
+    $tmpConfig = $configFile + '.tmp'
+    [System.IO.File]::WriteAllText($tmpConfig, $ini, [System.Text.Encoding]::UTF8)
+    try {
+        if ([System.IO.File]::Exists($configFile)) {
+            [System.IO.File]::Replace($tmpConfig, $configFile, $null)
+        } else {
+            [System.IO.File]::Move($tmpConfig, $configFile)
+        }
+    } catch {
+        try { [System.IO.File]::Delete($tmpConfig) } catch {}
+        throw
+    }
     if ($PreferredSavePath) {
         Write-OK "qBittorrent 配置已更新（启用 Web UI，端口 $($script:QbtPort)，默认下载目录：$PreferredSavePath）"
     } else {

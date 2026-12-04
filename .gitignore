@@ -1,6 +1,9 @@
 # Local build output
 release/
 
+# Dev-only notes and logs (not for release)
+project_log.md
+
 # Claude Code local config
 .claude/
 

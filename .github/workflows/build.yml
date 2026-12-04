@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+    paths:
+      - 'scripts/**'
+      - 'tools/**'
+      - 'assets/**'
+      - 'JSGAME/**'
+      - '启动安装助手.bat'
 
 jobs:
   build-and-release:

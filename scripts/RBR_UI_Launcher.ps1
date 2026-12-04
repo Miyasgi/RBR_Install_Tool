@@ -42,10 +42,12 @@ $jsGameDir    = Join-Path $projectRoot 'JSGAME'
 $jsgmeExeName = 'JSGME MOD MANAGER.exe'
 # Fill in the Baidu Netdisk URL for the MODS pack before distributing:
 $script:ModsGiteeUrl     = 'https://gitee.com/Miyasgi/RBR_Install_Tool/releases/download/v2.4.1/RBR_MODS.zip'
+$script:ModsGiteeSha256  = ''  # set when known SHA256 for Gitee asset is available
 $script:ModsGithubUrl    = 'https://github.com/Miyasgi/RBR_Install_Tool/releases/download/v2.2.1/RBR_MODS.zip'
 $script:ModsGithubSha256 = 'f83e3ac0da86cb8218a43e27563cac48422b412c6c0d551e9c38f707e4a64927'
 $script:ModsBaiduUrl     = 'https://pan.baidu.com/s/1ZiGbMfBat1Ok0I6nAU8Jxg?pwd=fxme'
 $script:I18nGiteeUrl     = 'https://gitee.com/Miyasgi/RBR_Install_Tool/releases/download/v2.4.1/RBRi18n-v1.3.3.zip'
+$script:ModsDlFromGitee  = $false
 
 $script:AppIcon = $null
 $script:LangCode = 'zh'
@@ -188,6 +190,13 @@ $script:Strings = @{
         'notify.qb.found.title'  = 'qBittorrent 已就绪'
         'notify.qb.found.body'   = 'qBittorrent 安装成功！现在可以点击【自动下载】继续'
         'mod.auto.deploy'        = '正在自动部署 JSGME...'
+        'mod.import.err.empty'   = '解压后目录为空，请确认 ZIP 文件内容'
+        'hash.checking'          = '正在校验文件完整性...'
+        'hash.fail'              = '校验失败：文件已损坏，请重试（SHA256 不匹配）'
+        'mod.jsgme.notfound'     = 'JSGME 文件复制后未找到，请检查 JSGAME 目录'
+        'rsf.parse.fail'         = '未能从官网页面解析到 torrent 或 installer 链接'
+        'backend.running'        = '检测到后台任务已在运行，请等待当前任务结束后再继续'
+        'btn.openlog'            = '查看安装日志'
     }
     en = @{
         'form.title'             = 'RBR Installer Assistant'
@@ -326,6 +335,13 @@ $script:Strings = @{
         'notify.qb.found.title'  = 'qBittorrent Ready'
         'notify.qb.found.body'   = 'qBittorrent installed! You can now click [Auto Download] to continue.'
         'mod.auto.deploy'        = 'Auto-deploying JSGME...'
+        'mod.import.err.empty'   = 'Extracted folder is empty — please verify the ZIP contents'
+        'hash.checking'          = 'Verifying file integrity...'
+        'hash.fail'              = 'Verification failed: file is corrupted, please retry (SHA256 mismatch)'
+        'mod.jsgme.notfound'     = 'JSGME not found after copy — please check the JSGAME directory'
+        'rsf.parse.fail'         = 'Failed to parse torrent or installer links from the official page'
+        'backend.running'        = 'A background task is already running. Please wait for it to finish.'
+        'btn.openlog'            = 'Open Install Log'
     }
 }
 
@@ -354,7 +370,7 @@ function Test-IsAdministrator {
 
 function Test-BackendRunLockInUse {
     try {
-        $m = New-Object System.Threading.Mutex($false, "Global\RBR_Auto_Installer")
+        $m = New-Object System.Threading.Mutex($false, "Local\RBR_Auto_Installer")
         $acquired = $m.WaitOne(0)
         $m.Dispose()
         return (-not $acquired)
@@ -367,7 +383,7 @@ function Start-BackendProcess {
     param([string]$Arguments)
 
     if (Test-BackendRunLockInUse) {
-        throw "检测到后台任务已在运行，请等待当前任务结束后再继续。"
+        throw (T 'backend.running')
     }
 
     return Start-Process -FilePath "powershell.exe" -ArgumentList $Arguments -WindowStyle Hidden -PassThru
@@ -550,7 +566,18 @@ function Resolve-AbsoluteUrl {
 function Get-RsfLatestLinks {
     param([string]$PageUrl)
 
-    $resp = Invoke-WebRequest -Uri $PageUrl -UseBasicParsing -ErrorAction Stop
+    $resp = $null
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            $resp = Invoke-WebRequest -Uri $PageUrl -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+            break
+        } catch {
+            $lastErr = $_
+            if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
+        }
+    }
+    if (-not $resp) { throw $lastErr }
     $torrentUrl = $null
     $exeUrl = $null
 
@@ -577,7 +604,7 @@ function Get-RsfLatestLinks {
     }
 
     if (-not $torrentUrl -or -not $exeUrl) {
-        throw "未能从官网页面解析到 torrent 或 installer 链接。"
+        throw (T 'rsf.parse.fail')
     }
 
     return @{
@@ -813,8 +840,8 @@ function Show-RunMonitor {
                                 if ($manualLaunchChosen) { continue }
                                 if ($phase -eq “wait-user-confirm” -and $msg -match '仍在等待下载完成') {
                                     # keep current prompt
-                                } elseif ($script:LangCode -eq 'zh') {
-                                    $lbl.Text = “状态：$msg”
+                                } else {
+                                    $lbl.Text = if ($script:LangCode -eq 'zh') { “状态：$msg” } else { “Status: $msg” }
                                 }
                             }
 
@@ -1276,17 +1303,26 @@ $tabPage1.Controls.Add($btnCancel)
 function Expand-I18nZip {
     param([string]$ZipPath, [string]$GameRoot)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $resolvedRoot = $null
+    try { $resolvedRoot = (Resolve-Path $GameRoot -ErrorAction Stop).Path } catch {}
+    if (-not $resolvedRoot) { $resolvedRoot = $GameRoot }
+    $rootPrefix = $resolvedRoot.TrimEnd('\') + '\'
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
-    foreach ($entry in $zip.Entries) {
-        if ($entry.FullName -match '[/\\]$') { continue }
-        $destPath = Join-Path $GameRoot $entry.FullName
-        $destDir  = Split-Path $destPath -Parent
-        if (-not (Test-Path $destDir)) {
-            New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName -match '[/\\]$') { continue }
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $GameRoot $entry.FullName))
+            if (-not ($destPath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                      [string]::Equals($destPath, $resolvedRoot, [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            $destDir  = Split-Path $destPath -Parent
+            if (-not (Test-Path $destDir)) {
+                New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
         }
-        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+    } finally {
+        $zip.Dispose()
     }
-    $zip.Dispose()
 }
 
 # Expand a MOD ZIP into DestPath with per-entry DoEvents for UI responsiveness.
@@ -1299,32 +1335,51 @@ function Expand-ModZip {
         [System.Windows.Forms.ProgressBar]$ProgressBar = $null
     )
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Disk space pre-flight: estimate extracted size as 2x ZIP size
+    try {
+        $zipBytes = (Get-Item $ZipPath -ErrorAction Stop).Length
+        $driveRoot = [System.IO.Path]::GetPathRoot($DestPath)
+        $drive = [System.IO.DriveInfo]::new($driveRoot)
+        if ($drive.AvailableFreeSpace -lt ($zipBytes * 2)) {
+            $needed = [math]::Round($zipBytes * 2 / 1GB, 1)
+            throw "磁盘空间不足，解压约需 $needed GB 可用空间"
+        }
+    } catch [System.IO.IOException] {}
+    $resolvedDest = $null
+    if (-not (Test-Path $DestPath)) { New-Item -Path $DestPath -ItemType Directory -Force | Out-Null }
+    try { $resolvedDest = (Resolve-Path $DestPath -ErrorAction Stop).Path } catch {}
+    if (-not $resolvedDest) { $resolvedDest = $DestPath }
+    $destPrefix = $resolvedDest.TrimEnd('\') + '\'
     $zip   = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     $total = $zip.Entries.Count
     $i     = 0
-    foreach ($entry in $zip.Entries) {
-        $i++
-        # Skip directory entries and Windows system files that are often locked
-        if ($entry.FullName -match '[/\\]$') { continue }
-        if ($entry.Name -match '^(desktop\.ini|thumbs\.db|\.DS_Store)$') { continue }
-        $destFile = Join-Path $DestPath $entry.FullName
-        $destDir  = Split-Path $destFile -Parent
-        if (-not (Test-Path $destDir)) {
-            New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+    try {
+        foreach ($entry in $zip.Entries) {
+            $i++
+            if ($entry.FullName -match '[/\\]$') { continue }
+            if ($entry.Name -match '^(desktop\.ini|thumbs\.db|\.DS_Store)$') { continue }
+            $destFile = [System.IO.Path]::GetFullPath((Join-Path $DestPath $entry.FullName))
+            if (-not ($destFile.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                      [string]::Equals($destFile, $resolvedDest, [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            $destDir  = Split-Path $destFile -Parent
+            if (-not (Test-Path $destDir)) {
+                New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+            }
+            try {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)
+            } catch {
+                # Skip files we can't write (locked system files, etc.) and continue
+            }
+            if (($StatusLabel -or $ProgressBar) -and ($i % 20 -eq 0 -or $i -eq $total)) {
+                $pct = [int]($i * 100 / [Math]::Max($total, 1))
+                if ($StatusLabel) { $StatusLabel.Text = (T 'mod.import.extracting' @($pct, $i, $total)) }
+                if ($ProgressBar)  { $ProgressBar.Value = [math]::Min(100, $pct) }
+                [System.Windows.Forms.Application]::DoEvents()
+            }
         }
-        try {
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)
-        } catch {
-            # Skip files we can't write (locked system files, etc.) and continue
-        }
-        if (($StatusLabel -or $ProgressBar) -and ($i % 20 -eq 0 -or $i -eq $total)) {
-            $pct = [int]($i * 100 / [Math]::Max($total, 1))
-            if ($StatusLabel) { $StatusLabel.Text = (T 'mod.import.extracting' @($pct, $i, $total)) }
-            if ($ProgressBar)  { $ProgressBar.Value = [math]::Min(100, $pct) }
-            [System.Windows.Forms.Application]::DoEvents()
-        }
+    } finally {
+        $zip.Dispose()
     }
-    $zip.Dispose()
 }
 
 $sepI18n = New-Object System.Windows.Forms.Label
@@ -1356,6 +1411,20 @@ $lblI18nStatus = New-Object System.Windows.Forms.Label
 $lblI18nStatus.Location = New-Object System.Drawing.Point(330, 433)
 $lblI18nStatus.Size     = New-Object System.Drawing.Size(420, 20)
 $tabPage1.Controls.Add($lblI18nStatus)
+
+$lnkOpenLog = New-Object System.Windows.Forms.LinkLabel
+$lnkOpenLog.Text     = (T 'btn.openlog')
+$lnkOpenLog.Location = New-Object System.Drawing.Point(20, 472)
+$lnkOpenLog.Size     = New-Object System.Drawing.Size(200, 20)
+$lnkOpenLog.Add_LinkClicked({
+    if (Test-Path $runtimeLogPath) {
+        try { Start-Process "notepad.exe" -ArgumentList "`"$runtimeLogPath`"" } catch {}
+    } else {
+        [System.Windows.Forms.MessageBox]::Show(
+            (T 'mod.import.err' (T 'rsf.parse.fail')), (T 'err.title'), 'OK', 'Information') | Out-Null
+    }
+})
+$tabPage1.Controls.Add($lnkOpenLog)
 
 # 启动时显示内置版本名称
 $script:I18nLocalZip = Get-ChildItem -Path $projectRoot -Filter 'RBRi18n*.zip' -ErrorAction SilentlyContinue |
@@ -1606,7 +1675,7 @@ $btnModImportZip.Add_Click({
             Show-BalloonTip -Title (T 'notify.moddl.done.title') -Text (T 'notify.moddl.done.body')
         } else {
             $pbModDl.Visible         = $false
-            $lblModImportStatus.Text = (T 'mod.import.err' '解压后目录为空，请确认 ZIP 文件内容')
+            $lblModImportStatus.Text = (T 'mod.import.err' (T 'mod.import.err.empty'))
         }
     } catch {
         $pbModDl.Visible         = $false
@@ -1657,7 +1726,8 @@ $btnModGithubDl.Add_Click({
 
     # Auto-select download source: try Gitee first (no VPN), fall back to GitHub
     $dlUrl = $script:ModsGithubUrl
-    $script:ModsDlTotalMB = 0
+    $script:ModsDlTotalMB  = 0
+    $script:ModsDlFromGitee = $false
     if (-not [string]::IsNullOrWhiteSpace($script:ModsGiteeUrl)) {
         try {
             $chk = [System.Net.HttpWebRequest]::Create([uri]$script:ModsGiteeUrl)
@@ -1666,6 +1736,7 @@ $btnModGithubDl.Add_Click({
             $cl2 = $chkResp.ContentLength
             $chkResp.Close()
             $dlUrl = $script:ModsGiteeUrl
+            $script:ModsDlFromGitee = $true
             if ($cl2 -gt 0) { $script:ModsDlTotalMB = [math]::Round($cl2 / 1MB, 1) }
         } catch {
             # Gitee unreachable — use GitHub; get file size from GitHub HEAD
@@ -1749,22 +1820,25 @@ $btnModGithubDl.Add_Click({
             return
         }
 
-        # SHA256 verification (if a hash is configured)
-        $expectedHash = $script:ModsGithubSha256
+        # SHA256 verification — pick hash based on which source was used
+        $expectedHash = if ($script:ModsDlFromGitee) { $script:ModsGiteeSha256 } else { $script:ModsGithubSha256 }
         if (-not [string]::IsNullOrWhiteSpace($expectedHash)) {
-            $lblModImportStatus.Text = '正在校验文件完整性...'
+            $lblModImportStatus.Text = (T 'hash.checking')
             [System.Windows.Forms.Application]::DoEvents()
             try {
-                $actualHash = (Get-FileHash -Path $tp2 -Algorithm SHA256).Hash.ToLower()
+                $actualHash = (Get-FileHash -Path $tp2 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
                 if ($actualHash -ne $expectedHash.ToLower()) {
                     try { Remove-Item $tp2 -Force -ErrorAction SilentlyContinue } catch {}
                     $pbModDl.Visible         = $false
-                    $lblModImportStatus.Text = "校验失败：文件已损坏，请重试（SHA256 不匹配）"
+                    $lblModImportStatus.Text = (T 'hash.fail')
                     $btnModGithubDl.Enabled  = $true
                     return
                 }
             } catch {
-                # Hash check failed to run — non-fatal, proceed anyway
+                $pbModDl.Visible         = $false
+                $lblModImportStatus.Text = (T 'mod.import.err' "$_")
+                $btnModGithubDl.Enabled  = $true
+                return
             }
         }
 
@@ -1881,7 +1955,7 @@ $btnModInstall.Add_Click({
         # Verify JSGME exe landed in game folder
         $jsgmeDest = Join-Path $gameRoot $jsgmeExeName
         if (-not (Test-Path $jsgmeDest)) {
-            $lblModInstallStatus.Text = (T 'mod.install.err' 'JSGME 文件复制后未找到，请检查 JSGAME 目录')
+            $lblModInstallStatus.Text = (T 'mod.install.err' (T 'mod.jsgme.notfound'))
             return
         }
 
@@ -2032,10 +2106,12 @@ $btnStart.Add_Click({
 
     $driveRoot = ""
     try { $driveRoot = [System.IO.Path]::GetPathRoot($download).TrimEnd('\\') } catch {}
-    $confirm = [System.Windows.Forms.MessageBox]::Show((T 'dlg.drive.confirm' $download, $driveRoot), (T 'dlg.drive.title'), "YesNo", "Question")
-    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
-        $btnStart.Enabled = $true
-        return
+    if ($driveRoot -match '^[Cc]:$') {
+        $confirm = [System.Windows.Forms.MessageBox]::Show((T 'dlg.drive.confirm' $download, $driveRoot), (T 'dlg.drive.title'), "YesNo", "Question")
+        if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
+            $btnStart.Enabled = $true
+            return
+        }
     }
 
     $argList = @(
@@ -2162,6 +2238,7 @@ function Apply-MainFormLanguage {
     $lblI18nTitle.Text    = (T 'i18n.step.title')
     $btnI18n.Text         = (T 'i18n.btn.install')
     $btnI18nUpdate.Text   = (T 'i18n.btn.update')
+    $lnkOpenLog.Text      = (T 'btn.openlog')
 
     $tabPage1.Text         = (T 'tab.install')
     $tabPage2.Text         = (T 'tab.mod')
@@ -2200,6 +2277,16 @@ $tabControl.Add_SelectedIndexChanged({
             }
         }
         Update-ModStatus -GameRoot $txtModRoot.Text.Trim()
+    }
+})
+
+# Keep Tab 2 game root in sync when Tab 1 download path changes
+$txtDownload.Add_TextChanged({
+    if ([string]::IsNullOrWhiteSpace($txtModRoot.Text)) {
+        $fill = $txtDownload.Text.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($fill)) {
+            $txtModRoot.Text = $fill
+        }
     }
 })
 
